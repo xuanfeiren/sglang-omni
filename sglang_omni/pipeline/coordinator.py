@@ -257,10 +257,18 @@ class Coordinator(SessionGraphRunner):
         logger.info("Coordinator stopped")
 
     async def fail_pending_requests(self, error: BaseException | str) -> None:
-        """Fail all requests currently owned by the coordinator."""
+        """Fail all requests and admin operations the coordinator still owns."""
         self.running = False
         message = str(error)
         self.fatal_error = message
+        # note (Xuanfei): the completion loop stops with the pipeline; fail these here.
+        for pending in self.admin_ops.values():
+            if pending.future is not None and not pending.future.done():
+                pending.future.set_exception(RuntimeError(message))
+                # note (Xuanfei): a caller whose send raised never awaits the future.
+                pending.future.exception()
+            else:
+                pass
         for request_id, info in list(self.requests.items()):
             info.state = RequestState.FAILED
             info.error = message
@@ -307,7 +315,7 @@ class Coordinator(SessionGraphRunner):
     ) -> AdminResponse:
         """Run an administrative operation against one or more stages."""
         if not self.running:
-            raise RuntimeError("Coordinator is not running")
+            raise RuntimeError(self.fatal_error or "Coordinator is not running")
         else:
             pass
 
@@ -333,9 +341,20 @@ class Coordinator(SessionGraphRunner):
         )
 
         async with self.admin_lock:
+            # note (Xuanfei): the pipeline may have failed while this call waited here.
+            if not self.running:
+                raise RuntimeError(self.fatal_error or "Coordinator is not running")
+            else:
+                pass
             self.admin_ops[op_id] = pending
             try:
+                assert pending.future is not None
                 for stage_name in target_stages:
+                    # note (Xuanfei): send no more once a failure ended the call.
+                    if pending.future.done():
+                        break
+                    else:
+                        pass
                     info = self.stages[stage_name]
                     await self.control_plane.send_admin(
                         stage_name,
@@ -343,7 +362,6 @@ class Coordinator(SessionGraphRunner):
                         AdminMessage(operation=operation),
                     )
 
-                assert pending.future is not None
                 results = await asyncio.wait_for(pending.future, timeout=timeout_s)
             finally:
                 self.admin_ops.pop(op_id, None)

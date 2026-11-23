@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import queue
 import threading
 import time
@@ -497,6 +498,151 @@ def test_omni_scheduler_distributed_update_failure_keeps_engine_paused() -> None
     assert (
         scheduler._engine_paused is True
     )  # noqa: leading-underscore  # production name
+
+
+class HeldAdminSendControlPlane(RecordingCoordinatorControlPlane):
+    """Holds each admin send until released, then optionally cancels it."""
+
+    def __init__(self, *, cancel_held_send: bool = False) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+        self.cancel_held_send = cancel_held_send
+
+    async def send_admin(
+        self, stage: str, endpoint: str, message: AdminMessage
+    ) -> None:
+        self.submitted.append((stage, endpoint, message))
+        await self.release.wait()
+        if self.cancel_held_send:
+            raise asyncio.CancelledError
+        else:
+            pass
+
+
+async def wait_for_first_admin_send(
+    control_plane: RecordingCoordinatorControlPlane, task: asyncio.Task
+) -> None:
+    """Wait up to 5 s for one send; re-raise the call's error if it ended first."""
+
+    async def sent() -> None:
+        while not control_plane.submitted and not task.done():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(sent(), timeout=5.0)
+    if not control_plane.submitted:
+        await task
+    else:
+        pass
+
+
+@pytest.mark.parametrize("failure", ["stage-failure", "stop"])
+def test_pipeline_failure_ends_admin_calls_in_flight_and_queued(failure: str) -> None:
+    """A failed or stopped pipeline ends waiting and queued admin calls at once."""
+
+    async def run() -> None:
+        coordinator = Coordinator(
+            "inproc://complete",
+            "inproc://abort",
+            entry_stage="preprocess",
+        )
+        control_plane = RecordingCoordinatorControlPlane()
+        coordinator.control_plane = control_plane
+        coordinator.running = True
+        coordinator.register_stage("decode", "inproc://decode")
+
+        in_flight = asyncio.create_task(
+            coordinator.update_weights_from_disk(
+                {"model_path": "/tmp/new-model"}, timeout_s=30
+            )
+        )
+        await wait_for_first_admin_send(control_plane, in_flight)
+        queued = asyncio.create_task(coordinator.model_info(timeout_s=30))
+        await asyncio.sleep(0)
+        if failure == "stop":
+            await coordinator.stop()
+            message = "Coordinator stopped"
+        else:
+            await coordinator.fail_pending_requests(RuntimeError("stage died"))
+            message = "stage died"
+
+        for task in (in_flight, queued):
+            with pytest.raises(RuntimeError, match=message):
+                await asyncio.wait_for(task, timeout=1)
+        assert len(control_plane.submitted) == 1
+        assert coordinator.admin_ops == {}
+        with pytest.raises(RuntimeError, match=message):
+            await coordinator.model_info()
+
+    asyncio.run(run())
+
+
+def test_pipeline_failure_during_an_admin_send_sends_to_no_further_stage() -> None:
+    """A failure that lands while a send is held ends the call before the next send."""
+
+    async def run() -> None:
+        coordinator = Coordinator(
+            "inproc://complete",
+            "inproc://abort",
+            entry_stage="preprocess",
+        )
+        control_plane = HeldAdminSendControlPlane()
+        coordinator.control_plane = control_plane
+        coordinator.running = True
+        coordinator.register_stage("decode", "inproc://decode")
+        coordinator.register_stage("vocoder", "inproc://vocoder")
+
+        task = asyncio.create_task(coordinator.model_info(timeout_s=30))
+        await wait_for_first_admin_send(control_plane, task)
+        await coordinator.fail_pending_requests(RuntimeError("stage died"))
+        control_plane.release.set()
+
+        with pytest.raises(RuntimeError, match="stage died"):
+            await asyncio.wait_for(task, timeout=1)
+        assert [stage for stage, _, _ in control_plane.submitted] == ["decode"]
+        assert coordinator.admin_ops == {}
+
+    asyncio.run(run())
+
+
+def test_failed_admin_future_is_retrieved_when_its_send_raises() -> None:
+    """A send that raises after a pipeline failure leaves no unretrieved exception."""
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        handler_contexts: list[dict[str, object]] = []
+        loop.set_exception_handler(
+            lambda _loop, context: handler_contexts.append(context)
+        )
+        coordinator = Coordinator(
+            "inproc://complete",
+            "inproc://abort",
+            entry_stage="preprocess",
+        )
+        control_plane = HeldAdminSendControlPlane(cancel_held_send=True)
+        coordinator.control_plane = control_plane
+        coordinator.running = True
+        coordinator.register_stage("decode", "inproc://decode")
+
+        task = asyncio.create_task(coordinator.model_info(timeout_s=30))
+        await wait_for_first_admin_send(control_plane, task)
+        (pending,) = coordinator.admin_ops.values()
+        await coordinator.fail_pending_requests(RuntimeError("stage died"))
+        control_plane.release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        assert pending.future.done()
+
+        # Dropping the failed future must not trip the loop's exception handler.
+        del pending, task
+        await asyncio.sleep(0)
+        gc.collect()
+        assert not any(
+            "never retrieved" in str(context.get("message", ""))
+            for context in handler_contexts
+        )
+
+    asyncio.run(run())
 
 
 def test_coordinator_admin_waits_for_all_stage_results() -> None:
